@@ -29,15 +29,15 @@ Here are some ideas to get you started:
 - ⚡ Fun fact: ...
 -->
 
-<!-- repo-stats:start -->
-[![Repositories created by chen3feng](repo-stats.svg)](https://github.com/chen3feng?tab=repositories)
-<!-- repo-stats:end -->
-
 Here are some of my personal profile:
 
 - 👯 I’m a programmer currently living in [Singapore](https://www.google.com/maps/@1.3307223,103.8743073,11.36z)
 
 My LinkedIn profile: [陈峰](https://www.linkedin.com/in/chen3feng/)
+
+<!-- repo-stats:start -->
+[![Repositories created by chen3feng](repo-stats.svg)](https://github.com/chen3feng?tab=repositories)
+<!-- repo-stats:end -->
 
 ![Github Stats](https://github-readme-stats.vercel.app/api?username=chen3feng&show_icons=true)
 
