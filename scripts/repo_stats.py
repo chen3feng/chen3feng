@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a dark, animated SVG card listing a GitHub user's created repos.
+"""Generate an animated SVG card listing a GitHub user's created repos.
 
 Data source is the GitHub GraphQL API. Output is a single self-contained SVG
 that can be embedded in a profile README, plus optional README marker updates.
@@ -53,6 +53,22 @@ query($login: String!, $after: String) {
 }
 """
 
+SINGLE_REPO_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    name
+    description
+    stargazerCount
+    forkCount
+    primaryLanguage { name }
+    isArchived
+    pushedAt
+    url
+  }
+}
+"""
+
 # GitHub linguist colors, plus a neutral fallback for repos without a language.
 LANG_COLORS: dict[str, str] = {
     "Python": "#3572A5",
@@ -77,26 +93,52 @@ LANG_COLORS: dict[str, str] = {
     "Zig": "#EC915C",
     "Other": "#8B949E",
 }
+# Dark-theme overrides; other languages reuse LANG_COLORS.
+LANG_COLORS_DARK: dict[str, str] = {
+    "C": "#9CA3AF",
+    "Java": "#D1903E",
+    "Ruby": "#D95757",
+    "C#": "#4CAF50",
+    "CSS": "#A47BE0",
+    "Lua": "#6C7BFF",
+}
 
-PALETTE = {
-    "bg_top": "#0B1328",
-    "bg_bottom": "#070B16",
-    "row_even": "#0F1A2E",
-    "row_odd": "#0B1425",
-    "border": "#1E2A44",
-    "text": "#E6EDF7",
-    "muted": "#8DA2BF",
-    "faint": "#5B6E8C",
-    "link": "#7DD3FC",
-    "accent": "#38BDF8",
-    "violet": "#818CF8",
-    "pink": "#F472B6",
-    "gold": "#FBBF24",
-    "gold_soft": "#FCD34D",
-    "emerald": "#34D399",
-    "medal_gold": "#F59E0B",
-    "medal_silver": "#94A3B8",
-    "medal_bronze": "#B45309",
+# token -> (dark, light) for CSS custom properties. Light values target
+# GitHub's light theme (page #FFFFFF, repo tables #F6F8FA).
+THEME_TOKENS: dict[str, tuple[str, str]] = {
+    "bg-top": ("#0B1328", "#FFFFFF"),
+    "bg-bottom": ("#070B16", "#F1F5FB"),
+    "row-even": ("#0F1A2E", "#FFFFFF"),
+    "row-odd": ("#0B1425", "#F6F8FA"),
+    "header-bg": ("#15213A", "#E8EEF6"),
+    "chip-bg": ("#111C33", "#F6F8FA"),
+    "chip-border": ("#22314F", "#D0D7DE"),
+    "border": ("#1E2A44", "#D0D7DE"),
+    "text": ("#E6EDF7", "#1F2328"),
+    "chip-text": ("#EDF3FC", "#0F172A"),
+    "muted": ("#8DA2BF", "#57606A"),
+    "faint": ("#5B6E8C", "#6E7781"),
+    "desc": ("#7C8FA8", "#57606A"),
+    "link": ("#7DD3FC", "#0969DA"),
+    "accent": ("#38BDF8", "#0969DA"),
+    "violet": ("#818CF8", "#4F46E5"),
+    "pink": ("#F472B6", "#DB2777"),
+    "gold": ("#FBBF24", "#9A6700"),
+    "gold-soft": ("#FCD34D", "#7D4E00"),
+    "emerald": ("#34D399", "#047857"),
+    "emerald-soft": ("#6EE7B7", "#065F46"),
+    "accent-soft": ("#93DDFD", "#0A5A8A"),
+    "violet-soft": ("#C4B5FD", "#4338CA"),
+    "medal-gold": ("#F59E0B", "#D97706"),
+    "medal-silver": ("#94A3B8", "#64748B"),
+    "medal-bronze": ("#B45309", "#92400E"),
+    "medal-text": ("#0B1020", "#FFFFFF"),
+    "grid": ("#FFFFFF", "#0F172A"),
+    "grid-op": ("0.035", "0.045"),
+    "halo-cyan": ("#38BDF8", "#38BDF8"),
+    "halo-cyan-op": ("0.30", "0.10"),
+    "halo-violet": ("#818CF8", "#818CF8"),
+    "halo-violet-op": ("0.24", "0.09"),
 }
 
 STAR_PATH = (
@@ -162,8 +204,11 @@ def esc(value: str) -> str:
     return escape(value, {'"': "&quot;", "'": "&apos;"})
 
 
-def lang_color(language: str | None) -> str:
-    return LANG_COLORS.get(language or "Other", LANG_COLORS["Other"])
+def lang_color(language: str | None, mode: str = "light") -> str:
+    label = language or "Other"
+    if mode == "dark":
+        return LANG_COLORS_DARK.get(label, LANG_COLORS.get(label, LANG_COLORS["Other"]))
+    return LANG_COLORS.get(label, LANG_COLORS["Other"])
 
 
 def lang_label(language: str | None) -> str:
@@ -336,6 +381,42 @@ def fetch_profile(
     return Profile(login=resolved_login, website_url=website_url, repos=repos)
 
 
+def parse_single_repo(payload: dict[str, Any], full_name: str) -> Repo:
+    repository = (payload.get("data") or {}).get("repository")
+    if not repository:
+        raise StatsError(f"GitHub repository not found: {full_name}")
+    return _repo_from_node(repository)
+
+
+def fetch_repo(
+    full_name: str,
+    token: str,
+    *,
+    opener: Callable[..., Any] | None = None,
+) -> Repo:
+    owner, sep, name = full_name.partition("/")
+    if not sep or not owner or not name:
+        raise StatsError(f"Repository must be owner/name: {full_name}")
+    payload = _graphql_post(
+        {"query": SINGLE_REPO_QUERY, "variables": {"owner": owner, "name": name}},
+        token,
+        opener,
+    )
+    return parse_single_repo(payload, full_name)
+
+
+def merge_repos(base: Iterable[Repo], extra: Iterable[Repo]) -> list[Repo]:
+    """Append extra repos, skipping ones already present (case-insensitive)."""
+    seen = {r.name_with_owner.lower() for r in base}
+    merged = list(base)
+    for repo in extra:
+        key = repo.name_with_owner.lower()
+        if key not in seen:
+            seen.add(key)
+            merged.append(repo)
+    return merged
+
+
 def _format_date(iso: str) -> str:
     return iso[:10] if len(iso) >= 10 else "N/A"
 
@@ -352,12 +433,25 @@ def _pill(
     width = 25 + text_width(value_text, 13, bold=True) + 12
     svg = (
         f'<g><rect x="{x}" y="{cy - 12}" width="{width:.0f}" height="24" rx="12" '
-        f'fill="{color}" fill-opacity="0.12" stroke="{color}" stroke-opacity="0.35"/>'
-        f'<path d="{icon_path}" transform="translate({x + 9},{cy - 5.5}) scale(0.6875)" fill="{color}"/>'
+        f'style="fill:var(--{color});stroke:var(--{color})" '
+        f'fill-opacity="0.12" stroke-opacity="0.35"/>'
+        f'<path d="{icon_path}" transform="translate({x + 9},{cy - 5.5}) scale(0.6875)" '
+        f'style="fill:var(--{color})"/>'
         f'<text x="{x + 24}" y="{cy}" dominant-baseline="central" font-family="{FONT_MONO}" '
-        f'font-size="13" font-weight="700" fill="{soft_color}">{esc(value_text)}</text></g>'
+        f'font-size="13" font-weight="700" style="fill:var(--{soft_color})">'
+        f"{esc(value_text)}</text></g>"
     )
     return svg, round(width)
+
+
+def theme_css(sorted_languages: list[str]) -> str:
+    """CSS variables for both themes plus the prefers-color-scheme switch."""
+    dark = "".join(f"--{name}:{d};" for name, (d, _) in THEME_TOKENS.items())
+    light = "".join(f"--{name}:{v};" for name, (_, v) in THEME_TOKENS.items())
+    for idx, lang in enumerate(sorted_languages):
+        dark += f"--lang-{idx}:{lang_color(lang, 'dark')};"
+        light += f"--lang-{idx}:{lang_color(lang, 'light')};"
+    return f":root{{{dark}}}@media (prefers-color-scheme: light){{:root{{{light}}}}}"
 
 
 def render_svg(
@@ -407,6 +501,9 @@ def render_svg(
     rows_y = table_header_y + table_header_h + 6
     height = rows_y + row_h * len(repo_list) + 44
 
+    lang_order = sorted({lang_label(r.language) for r in repo_list})
+    lang_index = {lang: idx for idx, lang in enumerate(lang_order)}
+
     # --- defs -----------------------------------------------------------------
     lang_clip = (
         f'<clipPath id="langbar-clip"><rect x="{pad}" y="{lang_bar_y}" width="{width - 2 * pad}" '
@@ -418,20 +515,17 @@ def render_svg(
     defs = (
         "<defs>"
         '<linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">'
-        f'<stop offset="0" stop-color="{PALETTE["bg_top"]}"/>'
-        f'<stop offset="1" stop-color="{PALETTE["bg_bottom"]}"/>'
+        '<stop offset="0" style="stop-color:var(--bg-top)"/>'
+        '<stop offset="1" style="stop-color:var(--bg-bottom)"/>'
         "</linearGradient>"
         '<linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">'
-        f'<stop offset="0" stop-color="{PALETTE["accent"]}"/>'
-        f'<stop offset="0.5" stop-color="{PALETTE["violet"]}"/>'
-        f'<stop offset="1" stop-color="{PALETTE["pink"]}"/>'
+        '<stop offset="0" style="stop-color:var(--accent)"/>'
+        '<stop offset="0.5" style="stop-color:var(--violet)"/>'
+        '<stop offset="1" style="stop-color:var(--pink)"/>'
         "</linearGradient>"
-        '<radialGradient id="halo-cyan"><stop offset="0" stop-color="#38BDF8" stop-opacity="0.30"/>'
-        '<stop offset="1" stop-color="#38BDF8" stop-opacity="0"/></radialGradient>'
-        '<radialGradient id="halo-violet"><stop offset="0" stop-color="#818CF8" stop-opacity="0.24"/>'
-        '<stop offset="1" stop-color="#818CF8" stop-opacity="0"/></radialGradient>'
         '<pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">'
-        '<path d="M32 0H0V32" fill="none" stroke="#FFFFFF" stroke-opacity="0.035"/></pattern>'
+        '<path d="M32 0H0V32" fill="none" '
+        'style="stroke:var(--grid);stroke-opacity:var(--grid-op)"/></pattern>'
         f"{lang_clip}{card_clip}</defs>"
     )
 
@@ -453,14 +547,19 @@ def render_svg(
         ".row{animation:rise .55s ease-out both}"
         ".shimmer{animation:shimmer 5s ease-in-out infinite}"
         "@media (prefers-reduced-motion: reduce){.row,.shimmer{animation:none}}"
+        f"{theme_css(lang_order)}"
         "</style>"
     )
     parts.append('<g clip-path="url(#card-clip)">')
     parts.append(f'<rect width="{width}" height="{height}" fill="url(#bg)"/>')
     parts.append(f'<rect width="{width}" height="{height}" fill="url(#grid)"/>')
-    parts.append('<circle cx="120" cy="10" r="220" fill="url(#halo-cyan)"/>')
     parts.append(
-        f'<circle cx="{width - 140}" cy="40" r="240" fill="url(#halo-violet)"/>'
+        '<circle cx="120" cy="10" r="220" '
+        'style="fill:var(--halo-cyan);opacity:var(--halo-cyan-op)"/>'
+    )
+    parts.append(
+        f'<circle cx="{width - 140}" cy="40" r="240" '
+        f'style="fill:var(--halo-violet);opacity:var(--halo-violet-op)"/>'
     )
     parts.append(
         f'<rect class="shimmer" width="{width}" height="3" fill="url(#accent)"/>'
@@ -468,32 +567,33 @@ def render_svg(
 
     # --- header ---------------------------------------------------------------
     parts.append(
-        f'<path d="{REPO_PATH}" transform="translate({pad},29) scale(1.3)" fill="{PALETTE["accent"]}"/>'
+        f'<path d="{REPO_PATH}" transform="translate({pad},29) scale(1.3)" '
+        f'style="fill:var(--accent)"/>'
         f'<text x="{pad + 32}" y="49" font-family="{FONT_SANS}" font-size="22" font-weight="800" '
-        f'fill="{PALETTE["text"]}">Repositories created '
-        f'<tspan font-size="16" font-weight="400" fill="{PALETTE["muted"]}">by</tspan> '
-        f'<tspan fill="{PALETTE["accent"]}" font-weight="600">{esc(user)}</tspan></text>'
+        f'style="fill:var(--text)">Repositories created '
+        f'<tspan font-size="16" font-weight="400" style="fill:var(--muted)">by</tspan> '
+        f'<tspan style="fill:var(--accent)" font-weight="600">{esc(user)}</tspan></text>'
     )
     parts.append(
         f'<text x="{right}" y="42" text-anchor="end" font-family="{FONT_SANS}" font-size="12" '
-        f'fill="{PALETTE["muted"]}">Updated {esc(updated)}</text>'
+        f'style="fill:var(--muted)">Updated {esc(updated)}</text>'
     )
     if website:
         shown = website.replace("https://", "").replace("http://", "").rstrip("/")
         parts.append(
             f'<text x="{right}" y="60" text-anchor="end" font-family="{FONT_SANS}" font-size="11" '
-            f'fill="{PALETTE["faint"]}">{esc(shown)}</text>'
+            f'style="fill:var(--faint)">{esc(shown)}</text>'
         )
 
     # --- stat chips -----------------------------------------------------------
-    chips: list[tuple[int, str, str, str]] = [
-        (summary.total_stars, "stars", PALETTE["gold"], PALETTE["gold_soft"]),
-        (summary.total_forks, "forks", PALETTE["emerald"], "#6EE7B7"),
-        (summary.repo_count, "repos", PALETTE["accent"], "#93DDFD"),
-        (len(summary.languages), "languages", PALETTE["violet"], "#C4B5FD"),
+    chips: list[tuple[int, str, str]] = [
+        (summary.total_stars, "stars", "gold"),
+        (summary.total_forks, "forks", "emerald"),
+        (summary.repo_count, "repos", "accent"),
+        (len(summary.languages), "languages", "violet"),
     ]
     chip_x = pad
-    for value, label, color, soft in chips:
+    for value, label, color in chips:
         value_text = str(value)
         chip_w = int(
             14
@@ -506,24 +606,26 @@ def render_svg(
         )
         parts.append(
             f'<g><rect x="{chip_x}" y="{chips_y}" width="{chip_w}" height="{chip_h}" rx="17" '
-            f'fill="#111C33" stroke="#22314F"/>'
-            f'<circle cx="{chip_x + 17}" cy="{chips_y + chip_h / 2:.0f}" r="4" fill="{color}"/>'
+            f'style="fill:var(--chip-bg);stroke:var(--chip-border)"/>'
+            f'<circle cx="{chip_x + 17}" cy="{chips_y + chip_h / 2:.0f}" r="4" '
+            f'style="fill:var(--{color})"/>'
             f'<text x="{chip_x + 28}" y="{chips_y + chip_h / 2:.0f}" dominant-baseline="central" '
-            f'font-family="{FONT_SANS}"><tspan font-size="15" font-weight="700" fill="#EDF3FC">'
-            f'{esc(value_text)}</tspan><tspan dx="5" font-size="12" fill="{PALETTE["muted"]}">'
-            f"{esc(label)}</tspan></text></g>"
+            f'font-family="{FONT_SANS}"><tspan font-size="15" font-weight="700" '
+            f'style="fill:var(--chip-text)">{esc(value_text)}</tspan>'
+            f'<tspan dx="5" font-size="12" style="fill:var(--muted)">{esc(label)}</tspan></text></g>'
         )
         chip_x += chip_w + 10
 
     parts.append(
-        f'<line x1="{pad}" y1="{divider_y}" x2="{right}" y2="{divider_y}" stroke="{PALETTE["border"]}"/>'
+        f'<line x1="{pad}" y1="{divider_y}" x2="{right}" y2="{divider_y}" '
+        f'style="stroke:var(--border)"/>'
     )
 
     # --- language mix ---------------------------------------------------------
     if summary.languages and legend_items:
         parts.append(
             f'<text x="{pad}" y="{lang_title_y}" font-family="{FONT_SANS}" font-size="11" '
-            f'font-weight="700" letter-spacing="1.5" fill="{PALETTE["faint"]}">LANGUAGE MIX</text>'
+            f'font-weight="700" letter-spacing="1.5" style="fill:var(--faint)">LANGUAGE MIX</text>'
         )
         total = sum(count for _, count in summary.languages)
         bar_w = width - 2 * pad
@@ -536,26 +638,28 @@ def render_svg(
             seg = max(seg, 2.0)
             parts.append(
                 f'<rect x="{sx:.2f}" y="{lang_bar_y}" width="{seg:.2f}" height="12" '
-                f'fill="{lang_color(lang)}"/>'
+                f'style="fill:var(--lang-{lang_index[lang]})"/>'
             )
             sx += seg
         parts.append("</g>")
         for lx, ly, lang, count in legend_items:
             parts.append(
-                f'<circle cx="{lx + 4}" cy="{ly - 4}" r="4" fill="{lang_color(lang)}"/>'
+                f'<circle cx="{lx + 4}" cy="{ly - 4}" r="4" '
+                f'style="fill:var(--lang-{lang_index[lang]})"/>'
                 f'<text x="{lx + 14}" y="{ly}" font-family="{FONT_SANS}" font-size="12" '
-                f'fill="{PALETTE["muted"]}"><tspan fill="{PALETTE["text"]}" font-weight="600">'
+                f'style="fill:var(--muted)"><tspan style="fill:var(--text)" font-weight="600">'
                 f"{esc(lang)}</tspan> {count}</text>"
             )
 
     # --- table header ---------------------------------------------------------
     parts.append(
         f'<rect x="{pad - 8}" y="{table_header_y}" width="{width - 2 * (pad - 8)}" '
-        f'height="{table_header_h}" rx="10" fill="#15213A" stroke="{PALETTE["border"]}"/>'
+        f'height="{table_header_h}" rx="10" '
+        f'style="fill:var(--header-bg);stroke:var(--border)"/>'
     )
     header_style = (
         f'font-family="{FONT_SANS}" font-size="11" font-weight="700" letter-spacing="1.2" '
-        f'fill="{PALETTE["muted"]}" dominant-baseline="central"'
+        f'style="fill:var(--muted)" dominant-baseline="central"'
     )
     header_cy = table_header_y + table_header_h // 2
     col_rank = 46
@@ -577,66 +681,65 @@ def render_svg(
     )
 
     # --- rows -----------------------------------------------------------------
-    medals = [PALETTE["medal_gold"], PALETTE["medal_silver"], PALETTE["medal_bronze"]]
+    medals = ["medal-gold", "medal-silver", "medal-bronze"]
     for idx, repo in enumerate(repo_list):
         ry = rows_y + idx * row_h
         cy = ry + row_h // 2
-        bg = PALETTE["row_even"] if idx % 2 == 0 else PALETTE["row_odd"]
+        bg = "row-even" if idx % 2 == 0 else "row-odd"
         parts.append(
             f'<g class="row" style="animation-delay:{min(idx * 35, 700)}ms">'
             f'<rect x="{pad - 8}" y="{ry}" width="{width - 2 * (pad - 8)}" height="{row_h - 4}" '
-            f'rx="10" fill="{bg}" stroke="{PALETTE["border"]}" stroke-opacity="0.55"/>'
+            f'rx="10" style="fill:var(--{bg});stroke:var(--border)" stroke-opacity="0.55"/>'
         )
         rank = idx + 1
         if rank <= 3 and repo.stars > 0:
             parts.append(
-                f'<circle cx="{col_rank}" cy="{cy - 2}" r="11" fill="{medals[rank - 1]}" fill-opacity="0.9"/>'
+                f'<circle cx="{col_rank}" cy="{cy - 2}" r="11" '
+                f'style="fill:var(--{medals[rank - 1]})" fill-opacity="0.9"/>'
                 f'<text x="{col_rank}" y="{cy - 2}" text-anchor="middle" dominant-baseline="central" '
                 f'font-family="{FONT_SANS}" font-size="12" font-weight="800" '
-                f'fill="#0B1020">{rank}</text>'
+                f'style="fill:var(--medal-text)">{rank}</text>'
             )
         else:
             parts.append(
                 f'<text x="{col_rank}" y="{cy - 2}" text-anchor="middle" dominant-baseline="central" '
                 f'font-family="{FONT_SANS}" font-size="13" font-weight="600" '
-                f'fill="{PALETTE["muted"]}">{rank}</text>'
+                f'style="fill:var(--muted)">{rank}</text>'
             )
         name = truncate_to_width(repo.name, 15, 255, bold=True)
         name_decoration = ' text-decoration="line-through"' if repo.archived else ""
-        name_fill = PALETTE["faint"] if repo.archived else PALETTE["link"]
+        name_token = "faint" if repo.archived else "link"
         parts.append(
             f'<a href="{esc(repo.url)}" target="_blank">'
             f'<text x="{col_repo}" y="{ry + 21}" font-family="{FONT_SANS}" font-size="15" '
-            f'font-weight="700" fill="{name_fill}"{name_decoration}>{esc(name)}</text></a>'
+            f'font-weight="700" style="fill:var(--{name_token})"{name_decoration}>'
+            f"{esc(name)}</text></a>"
         )
         if repo.description:
             desc = truncate_to_width(repo.description, 12, 268)
             parts.append(
                 f'<text x="{col_repo}" y="{ry + 39}" font-family="{FONT_SANS}" font-size="12" '
-                f'fill="#7C8FA8">{esc(desc)}</text>'
+                f'style="fill:var(--desc)">{esc(desc)}</text>'
             )
+        lang_key = lang_label(repo.language)
         parts.append(
-            f'<circle cx="{col_lang + 4}" cy="{cy - 2}" r="4.5" fill="{lang_color(repo.language)}"/>'
+            f'<circle cx="{col_lang + 4}" cy="{cy - 2}" r="4.5" '
+            f'style="fill:var(--lang-{lang_index[lang_key]})"/>'
             f'<text x="{col_lang + 16}" y="{cy - 2}" dominant-baseline="central" '
-            f'font-family="{FONT_SANS}" font-size="12" fill="{PALETTE["text"]}">'
-            f"{esc(lang_label(repo.language))}</text>"
+            f'font-family="{FONT_SANS}" font-size="12" style="fill:var(--text)">'
+            f"{esc(lang_key)}</text>"
         )
         star_pill, _ = _pill(
-            col_stars,
-            cy - 2,
-            STAR_PATH,
-            repo.stars,
-            PALETTE["gold"],
-            PALETTE["gold_soft"],
+            col_stars, cy - 2, STAR_PATH, repo.stars, "gold", "gold-soft"
         )
         fork_pill, _ = _pill(
-            col_forks, cy - 2, FORK_PATH, repo.forks, PALETTE["emerald"], "#6EE7B7"
+            col_forks, cy - 2, FORK_PATH, repo.forks, "emerald", "emerald-soft"
         )
         parts.append(star_pill)
         parts.append(fork_pill)
         parts.append(
             f'<text x="{right - 8}" y="{cy - 2}" text-anchor="end" dominant-baseline="central" '
-            f'font-family="{FONT_MONO}" font-size="12" fill="{PALETTE["muted"]}">'
+            f'font-family="{FONT_MONO}" font-size="12" style="fill:var(--muted)">'
             f"{esc(_format_date(repo.pushed_at))}</text></g>"
         )
 
@@ -644,9 +747,9 @@ def render_svg(
     footer_y = rows_y + row_h * len(repo_list) + 22
     parts.append(
         f'<text x="{pad}" y="{footer_y}" font-family="{FONT_SANS}" font-size="11" '
-        f'fill="{PALETTE["faint"]}">Generated with repo-stats · refreshed daily via GitHub Actions</text>'
+        f'style="fill:var(--faint)">Generated with repo-stats · refreshed daily via GitHub Actions</text>'
         f'<text x="{right}" y="{footer_y}" text-anchor="end" font-family="{FONT_SANS}" font-size="11" '
-        f'fill="{PALETTE["faint"]}">github.com/{esc(user)}</text>'
+        f'style="fill:var(--faint)">github.com/{esc(user)}</text>'
     )
     parts.append("</g></svg>")
     return "".join(parts)
@@ -657,16 +760,42 @@ def readme_block(image_path: str, user: str) -> str:
     return f"{README_START}\n{image}\n{README_END}"
 
 
-def update_readme(readme_text: str, block: str) -> str:
-    """Replace the marker block, or append it when markers are missing."""
+def update_readme(
+    readme_text: str,
+    block: str,
+    after_heading: str = "",
+    before_heading: str = "",
+) -> str:
+    """Replace the marker block, or append it when markers are missing.
+
+    Existing blocks are always replaced in place. When absent, before_heading
+    inserts the block just above that heading line, after_heading just below
+    it, and neither appends it at the end of the file.
+    """
     start = readme_text.find(README_START)
     end = readme_text.find(README_END)
     if start != -1 and end != -1 and end > start:
-        before = readme_text[:start]
-        after = readme_text[end + len(README_END) :]
-        return f"{before}{block}{after}"
-    stripped = readme_text.rstrip("\n")
-    return f"{stripped}\n\n{block}\n" if stripped else f"{block}\n"
+        before = readme_text[:start].rstrip("\n")
+        after = readme_text[end + len(README_END) :].lstrip("\n")
+        out = (before + "\n\n" if before else "") + block + "\n"
+        return out + ("\n" + after if after else "")
+
+    lines = readme_text.splitlines(keepends=True)
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if before_heading and stripped.startswith(before_heading.strip()):
+            head = "".join(lines[:idx]).rstrip("\n")
+            tail = "".join(lines[idx:])
+            prefix = head + "\n\n" if head else ""
+            return prefix + block + "\n\n" + tail
+        if after_heading and stripped.startswith(after_heading.strip()):
+            head = "".join(lines[: idx + 1]).rstrip("\n")
+            tail = "".join(lines[idx + 1 :]).lstrip("\n")
+            out = head + "\n\n" + block + "\n"
+            return out + ("\n" + tail if tail else "")
+
+    stripped_text = readme_text.rstrip("\n")
+    return f"{stripped_text}\n\n{block}\n" if stripped_text else f"{block}\n"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -682,6 +811,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--readme", default="", help="README to update between repo-stats markers"
     )
+    parser.add_argument(
+        "--include",
+        action="append",
+        default=[],
+        metavar="OWNER/NAME",
+        help="Extra repository to include, repeatable (e.g. org/repo you created)",
+    )
     parser.add_argument("--min-stars", type=int, default=0)
     parser.add_argument("--min-forks", type=int, default=0)
     parser.add_argument("--top", type=int, default=None)
@@ -689,6 +825,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--date", default="", help="Override Updated date (YYYY-MM-DD)")
     parser.add_argument(
         "--website", default="", help="Override website shown in the header"
+    )
+    parser.add_argument(
+        "--readme-after",
+        default="",
+        help="Heading line; place a missing marker block right after it",
+    )
+    parser.add_argument(
+        "--readme-before",
+        default="",
+        help="Heading line; place a missing marker block right before it",
     )
     return parser.parse_args(argv)
 
@@ -703,11 +849,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         profile = fetch_profile(args.user, args.token)
+        extras = [fetch_repo(name, args.token) for name in args.include]
     except StatsError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     selected = select_repos(
-        profile.repos, min_stars=args.min_stars, min_forks=args.min_forks, top=args.top
+        merge_repos(profile.repos, extras),
+        min_stars=args.min_stars,
+        min_forks=args.min_forks,
+        top=args.top,
     )
     updated = args.date or time.strftime("%Y-%m-%d", time.gmtime())
     svg = render_svg(
@@ -730,7 +880,9 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.readme, encoding="utf-8") as fh:
             current = fh.read()
         with open(args.readme, "w", encoding="utf-8") as fh:
-            fh.write(update_readme(current, block))
+            fh.write(
+                update_readme(current, block, args.readme_after, args.readme_before)
+            )
     print(f"wrote {args.out} ({len(selected)} repos)")
     return 0
 
