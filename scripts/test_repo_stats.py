@@ -190,6 +190,108 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("opacity:0", svg)
 
 
+class ThemeTests(unittest.TestCase):
+    def test_svg_declares_dark_and_light_variables(self) -> None:
+        svg = rs.render_svg(
+            [make_repo("alpha", stars=3, language="Python")],
+            "alice",
+            "2026-12-28",
+        )
+        self.assertIn("prefers-color-scheme: light", svg)
+        self.assertIn("--bg-top:#0B1328", svg)
+        self.assertIn("--bg-top:#FFFFFF", svg)
+        self.assertIn("--text:#E6EDF7", svg)
+        self.assertIn("--text:#1F2328", svg)
+
+    def test_language_color_has_dark_and_light_variants(self) -> None:
+        self.assertEqual(rs.lang_color("Python", "light"), "#3572A5")
+        self.assertEqual(rs.lang_color("Python", "dark"), "#3572A5")
+        self.assertEqual(rs.lang_color("C", "light"), "#555555")
+        self.assertEqual(rs.lang_color("C", "dark"), "#9CA3AF")
+        self.assertEqual(rs.lang_color(None, "dark"), "#8B949E")
+
+    def test_language_variables_match_row_language_indexes(self) -> None:
+        repos = [
+            make_repo("a", stars=2, language="Go"),
+            make_repo("b", stars=1, language="Python"),
+            make_repo("c", stars=1, language=None),
+        ]
+        svg = rs.render_svg(repos, "alice", "2026-12-28")
+        lang_order = sorted({"Go", "Python", "Other"})
+        for idx, lang in enumerate(lang_order):
+            self.assertIn(f"--lang-{idx}:{rs.lang_color(lang, 'dark')}", svg)
+            self.assertIn(f"--lang-{idx}:{rs.lang_color(lang, 'light')}", svg)
+        self.assertIn("fill:var(--lang-2)", svg)
+
+
+class SingleRepoTests(unittest.TestCase):
+    def test_single_repo_query_returns_repo(self) -> None:
+        page = {
+            "data": {
+                "repository": {
+                    "nameWithOwner": "blade-build/blade-build",
+                    "name": "blade-build",
+                    "description": "Blade is a build system",
+                    "stargazerCount": 2113,
+                    "forkCount": 480,
+                    "primaryLanguage": {"name": "Python"},
+                    "isArchived": False,
+                    "pushedAt": "2026-08-13T14:17:42Z",
+                    "url": "https://github.com/blade-build/blade-build",
+                }
+            }
+        }
+        seen: list[dict[str, Any]] = []
+        repo = rs.fetch_repo(
+            "blade-build/blade-build", "tok", opener=fake_opener([page], seen)
+        )
+        self.assertEqual(repo.name_with_owner, "blade-build/blade-build")
+        self.assertEqual((repo.stars, repo.forks, repo.language), (2113, 480, "Python"))
+        self.assertEqual(
+            seen[0]["variables"], {"owner": "blade-build", "name": "blade-build"}
+        )
+
+    def test_missing_repo_raises_stats_error(self) -> None:
+        with self.assertRaises(rs.StatsError):
+            rs.fetch_repo(
+                "a/b", "tok", opener=fake_opener([{"data": {"repository": None}}], [])
+            )
+
+    def test_merge_repos_skips_duplicates_case_insensitive(self) -> None:
+        base = [make_repo("alpha", stars=1)]
+        dup = rs.Repo(
+            name_with_owner="U/ALPHA",
+            name="alpha",
+            description="",
+            stars=99,
+            forks=0,
+            language=None,
+            archived=False,
+            pushed_at="",
+            url="https://github.com/u/alpha",
+        )
+        extra = [dup, make_repo("beta", stars=2)]
+        merged = rs.merge_repos(base, extra)
+        self.assertEqual([r.name for r in merged], ["alpha", "beta"])
+        self.assertEqual(merged[0].stars, 1)
+
+    def test_included_org_repo_ranks_first(self) -> None:
+        owned = [make_repo("toft", stars=349)]
+        blade = rs.Repo(
+            name_with_owner="blade-build/blade-build",
+            name="blade-build",
+            description="Blade is a build system",
+            stars=2113,
+            forks=480,
+            language="Python",
+            archived=False,
+            pushed_at="2026-08-13T14:17:42Z",
+            url="https://github.com/blade-build/blade-build",
+        )
+        selected = rs.select_repos(rs.merge_repos(owned, [blade]))
+        self.assertEqual([r.name for r in selected], ["blade-build", "toft"])
+
+
 class FakeResponse(io.BytesIO):
     def __enter__(self) -> Any:
         return self
@@ -291,6 +393,46 @@ class ReadmeTests(unittest.TestCase):
         out = rs.update_readme(text, block)
         self.assertTrue(out.endswith(block + "\n"))
         self.assertEqual(out.count(rs.README_START), 2)
+
+
+class ReadmePlacementTests(unittest.TestCase):
+    def test_update_readme_inserts_after_matching_heading(self) -> None:
+        text = "## About\n\nIntro line.\n\n## Projects\n\nrest\n"
+        block = rs.readme_block("repo-stats.svg", "alice")
+        out = rs.update_readme(text, block, after_heading="## About")
+        self.assertEqual(
+            out,
+            f"## About\n\n{block}\n\nIntro line.\n\n## Projects\n\nrest\n",
+        )
+
+    def test_update_readme_heading_prefix_matches_emoji_heading(self) -> None:
+        text = "## About Me 👋\nintro\n"
+        block = rs.readme_block("repo-stats.svg", "alice")
+        out = rs.update_readme(text, block, after_heading="## About Me")
+        self.assertEqual(out, f"## About Me 👋\n\n{block}\n\nintro\n")
+
+    def test_update_readme_existing_block_still_replaced_in_place(self) -> None:
+        block = rs.readme_block("repo-stats.svg", "alice")
+        text = f"## About Me 👋\nintro\n\n{block}\n\nrest\n"
+        out = rs.update_readme(text, rs.readme_block("new.svg", "alice"), "## About Me")
+        self.assertTrue(out.startswith("## About Me 👋\nintro\n"))
+        self.assertNotIn("repo-stats.svg", out)
+        self.assertIn("new.svg", out)
+
+
+class ReadmeBeforeHeadingTests(unittest.TestCase):
+    def test_inserts_block_before_heading(self) -> None:
+        text = "## Intro\n\nHere are some of my personal profile:\n\n- line\n"
+        block = rs.readme_block("repo-stats.svg", "alice")
+        out = rs.update_readme(
+            text, block, before_heading="Here are some of my personal profile:"
+        )
+        self.assertEqual(
+            out,
+            "## Intro\n\n"
+            + block
+            + "\n\nHere are some of my personal profile:\n\n- line\n",
+        )
 
 
 if __name__ == "__main__":
