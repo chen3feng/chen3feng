@@ -35,14 +35,14 @@ Here are some of my personal profile:
 
 My LinkedIn profile: [陈峰](https://www.linkedin.com/in/chen3feng/)
 
-<!-- repo-stats:start -->
-[![Repositories created by chen3feng](repo-stats.svg)](https://github.com/chen3feng?tab=repositories)
-<!-- repo-stats:end -->
-
-![Github Stats](https://github-readme-stats.vercel.app/api?username=chen3feng&show_icons=true)
-
 ## Programming Languages
 
 - ★★★ C++, C, Python
 - ★★☆ Bash, Visual Basic, Golang
 - ★☆☆ Java, JavaScript, C#
+
+<!-- repo-stats:start -->
+[![Repositories created by chen3feng](repo-stats.svg)](https://github.com/chen3feng?tab=repositories)
+<!-- repo-stats:end -->
+
+![Github Stats](https://github-readme-stats.vercel.app/api?username=chen3feng&show_icons=true)
